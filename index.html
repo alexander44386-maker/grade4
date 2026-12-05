@@ -1779,28 +1779,39 @@ function idbRun(mode, fn) {
   }));
 }
 async function bigHydrate() {
-  for (const k of BIG_KEYS) {
-    try {
-      let v = await idbRun("readonly", st => st.get(k));
-      if (v === undefined) {
-        // One-time migration of whatever this device already had in localStorage.
-        const raw = localStorage.getItem(k);
-        if (raw) {
-          try {
-            v = JSON.parse(raw);
-          } catch (e) {}
-        }
-        if (v !== undefined) {
-          await idbRun("readwrite", st => st.put(v, k));
-          localStorage.removeItem(k); // only after the IndexedDB copy is safely written
-        }
+  const t0 = performance.now();
+  // Values are stored in IndexedDB as JSON *strings*: reading/writing one big
+  // string is far faster than structured-cloning a deep object graph (slow on
+  // phones). Older copies stored as plain objects are still read correctly.
+  async function one(k) {
+    let raw = await idbRun("readonly", st => st.get(k));
+    if (raw === undefined) {
+      // One-time migration of whatever this device already had in localStorage
+      // (copied as-is, no parse/stringify round trip).
+      const ls = localStorage.getItem(k);
+      if (ls) {
+        await idbRun("readwrite", st => st.put(ls, k));
+        localStorage.removeItem(k); // only after the IndexedDB copy is safely written
+        raw = ls;
       }
-      if (v !== undefined) bigCache[k] = v;
-    } catch (e) {
-      console.warn("IndexedDB unavailable, using localStorage for", k, e);
-      bigUnavailable = true;
+    }
+    if (raw !== undefined) {
+      try {
+        bigCache[k] = typeof raw === "string" ? JSON.parse(raw) : raw;
+      } catch (e) {
+        console.warn("Stored copy of " + k + " was unreadable, ignoring it", e);
+      }
     }
   }
+  try {
+    // Never let a stuck IndexedDB keep the app on the loading screen.
+    await Promise.race([Promise.all(BIG_KEYS.map(one)), new Promise((_, rej) => setTimeout(() => rej(new Error("IndexedDB timed out")), 8000))]);
+  } catch (e) {
+    console.warn("IndexedDB unavailable, using localStorage for big data:", e);
+    bigUnavailable = true;
+  }
+  bigHydrated = true;
+  console.log("[boot] big data ready in " + Math.round(performance.now() - t0) + " ms" + (bigUnavailable ? " (fallback mode)" : ""));
 }
 function bigGet(k) {
   if (k in bigCache) return bigCache[k];
@@ -1812,7 +1823,29 @@ function bigGet(k) {
   }
   return undefined;
 }
+// IndexedDB writes are coalesced and deferred so a burst of saves (or the
+// mount-time re-saves) costs one write of the latest copy, off the critical path.
+let bigPending = {};
+let bigWriteTimer = null;
+function bigWriteNow() {
+  clearTimeout(bigWriteTimer);
+  bigWriteTimer = null;
+  const batch = bigPending;
+  bigPending = {};
+  Object.keys(batch).forEach(k => {
+    const v = batch[k];
+    bigWriteChain = bigWriteChain.then(() => idbRun("readwrite", st => st.put(JSON.stringify(v), k))).then(() => {
+      bigWriteFailed = false;
+    }).catch(e => {
+      bigWriteFailed = true;
+      console.warn("Could not store " + k + " on this device:", e);
+    });
+  });
+}
 function bigSet(k, v) {
+  // During startup, React's mount effects re-save the exact object we just
+  // loaded. Nothing changed, so don't rewrite several MB for it.
+  if (!bootHydrationDone && bigCache[k] === v) return;
   bigCache[k] = v;
   if (bigUnavailable) {
     try {
@@ -1823,16 +1856,30 @@ function bigSet(k, v) {
     }
     return;
   }
-  bigWriteChain = bigWriteChain.then(() => idbRun("readwrite", st => st.put(v, k))).then(() => {
-    bigWriteFailed = false;
-  }).catch(e => {
-    bigWriteFailed = true;
-    console.warn("Could not store " + k + " on this device:", e);
-  });
+  bigPending[k] = v;
+  if (!bigWriteTimer) bigWriteTimer = setTimeout(bigWriteNow, 500);
 }
-// Resolves true when every big-data write so far actually landed on this device.
+// Writes anything still waiting, then resolves true when every big-data write
+// so far actually landed on this device.
 function bigFlush() {
+  bigWriteNow();
   return bigWriteChain.then(() => !bigWriteFailed);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") bigWriteNow();
+});
+window.addEventListener("pagehide", bigWriteNow);
+// Order-insensitive deep compare (Firebase hands keys back sorted).
+function deepEqualJSON(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  if (ka.length !== Object.keys(b).length) return false;
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEqualJSON(a[k], b[k])) return false;
+  }
+  return true;
 }
 
 // Bundles every synced localStorage key (gs4_ and ta-) into one JSON blob for Firebase.
@@ -1927,13 +1974,23 @@ async function loadFromCloud() {
       // the local edit already queued its own push to the cloud, so things
       // reconcile on their own a moment later.
       if (lastLocalEditAt >= fetchStartedAt) return false;
+      // Only touch (and re-render for) what actually differs from this device,
+      // so a normal startup where nothing changed stays cheap.
+      let changed = false;
       Object.keys(remote).forEach(k => {
         try {
+          let local;
+          if (BIG_KEYS.includes(k)) local = bigGet(k);else {
+            const raw = localStorage.getItem(k);
+            local = raw ? JSON.parse(raw) : undefined;
+          }
+          if (local !== undefined && deepEqualJSON(local, remote[k])) return;
+          changed = true;
           if (BIG_KEYS.includes(k)) bigSet(k, remote[k]);else localStorage.setItem(k, JSON.stringify(remote[k]));
         } catch (e) {}
       });
       await bigFlush();
-      return true;
+      return changed;
     }
     return false;
   } catch (e) {
@@ -1953,7 +2010,9 @@ let CONTENT_DATA;
 {
   const xhr = new XMLHttpRequest();
   xhr.open("GET", "./g4content.json", false);
+  const _xhrT0 = performance.now();
   xhr.send(null);
+  console.log("[boot] content json loaded in " + Math.round(performance.now() - _xhrT0) + " ms");
   if (xhr.status !== 200 && xhr.status !== 0) {
     throw new Error("Failed to load g4content.json (status " + xhr.status + "). Make sure g4content.json is uploaded next to this HTML file.");
   }
@@ -14413,7 +14472,28 @@ function App() {
    then hydrate from Firebase in the background so other-device
    progress still shows up, without blocking first paint.
    ========================================================= */
-bigHydrate().catch(e => console.warn("bigHydrate failed", e)).then(() => {
+// The big built-in backup (question bank + edits, several MB) lives in its own
+// file so every normal startup only downloads the small content file. It is
+// fetched ONLY on a device that has no saved bank/edits yet (fresh browser).
+async function loadSeedIfNeeded() {
+  if (CONTENT_DATA.seed) return; // older all-in-one content file already has it
+  if (!BIG_KEYS.some(k => bigGet(k) === undefined)) return; // this device has its data
+  const t0 = performance.now();
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
+    const res = await fetch("./g4seed.json", {
+      signal: ctl.signal
+    });
+    clearTimeout(timer);
+    if (res.ok) CONTENT_DATA.seed = await res.json();
+    console.log("[boot] seed backup loaded in " + Math.round(performance.now() - t0) + " ms");
+  } catch (e) {
+    console.warn("Seed backup not loaded (continuing without it):", e && e.message);
+  }
+}
+
+bigHydrate().catch(e => console.warn("bigHydrate failed", e)).then(loadSeedIfNeeded).then(() => {
   ReactDOM.createRoot(document.getElementById("root")).render(/*#__PURE__*/React.createElement(App, null));
   return loadFromCloud();
 }).then(cloudSynced => {
