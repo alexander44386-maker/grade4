@@ -1736,6 +1736,105 @@ function isSyncedKey(k) {
   return !!k && (LS_PREFIXES.some(p => k.indexOf(p) === 0) || EXTRA_SYNCED_KEYS.includes(k));
 }
 
+/* ---------------------------------------------------------
+   BIG DATA STORE (IndexedDB)
+   The question bank + content edits are several MB together, which is
+   at/over the ~5 MB localStorage limit of a browser origin (and
+   <username>.github.io shares ONE limit across every repo's app). When
+   localStorage.setItem throws "quota exceeded" the old code swallowed the
+   error, so new additions never reached localStorage — and the Firebase push
+   (which is built FROM localStorage) re-uploaded the old copy while still
+   saying "Saved to Firebase!". These two keys now live in IndexedDB (no 5 MB
+   cap) behind a synchronous in-memory cache, hydrated before first render.
+   --------------------------------------------------------- */
+const BIG_KEYS = ["gs4_content_edits_v1", "gs4_question_bank_v1"];
+const bigCache = {};
+let bigUnavailable = false; // true if IndexedDB can't be used (falls back to localStorage)
+let bigWriteFailed = false;
+let bigWriteChain = Promise.resolve();
+let _bigDbPromise = null;
+function bigDb() {
+  if (!_bigDbPromise) {
+    _bigDbPromise = new Promise((resolve, reject) => {
+      if (!window.indexedDB) {
+        reject(new Error("IndexedDB not available"));
+        return;
+      }
+      const req = indexedDB.open("gs4_bigdata", 1);
+      req.onupgradeneeded = () => req.result.createObjectStore("kv");
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error("IndexedDB blocked"));
+    });
+  }
+  return _bigDbPromise;
+}
+function idbRun(mode, fn) {
+  return bigDb().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction("kv", mode);
+    const r = fn(tx.objectStore("kv"));
+    tx.oncomplete = () => resolve(r ? r.result : undefined);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+  }));
+}
+async function bigHydrate() {
+  for (const k of BIG_KEYS) {
+    try {
+      let v = await idbRun("readonly", st => st.get(k));
+      if (v === undefined) {
+        // One-time migration of whatever this device already had in localStorage.
+        const raw = localStorage.getItem(k);
+        if (raw) {
+          try {
+            v = JSON.parse(raw);
+          } catch (e) {}
+        }
+        if (v !== undefined) {
+          await idbRun("readwrite", st => st.put(v, k));
+          localStorage.removeItem(k); // only after the IndexedDB copy is safely written
+        }
+      }
+      if (v !== undefined) bigCache[k] = v;
+    } catch (e) {
+      console.warn("IndexedDB unavailable, using localStorage for", k, e);
+      bigUnavailable = true;
+    }
+  }
+}
+function bigGet(k) {
+  if (k in bigCache) return bigCache[k];
+  if (bigUnavailable) {
+    try {
+      const raw = localStorage.getItem(k);
+      if (raw) return JSON.parse(raw);
+    } catch (e) {}
+  }
+  return undefined;
+}
+function bigSet(k, v) {
+  bigCache[k] = v;
+  if (bigUnavailable) {
+    try {
+      localStorage.setItem(k, JSON.stringify(v));
+      bigWriteFailed = false;
+    } catch (e) {
+      bigWriteFailed = true;
+    }
+    return;
+  }
+  bigWriteChain = bigWriteChain.then(() => idbRun("readwrite", st => st.put(v, k))).then(() => {
+    bigWriteFailed = false;
+  }).catch(e => {
+    bigWriteFailed = true;
+    console.warn("Could not store " + k + " on this device:", e);
+  });
+}
+// Resolves true when every big-data write so far actually landed on this device.
+function bigFlush() {
+  return bigWriteChain.then(() => !bigWriteFailed);
+}
+
 // Bundles every synced localStorage key (gs4_ and ta-) into one JSON blob for Firebase.
 function buildLocalSnapshot() {
   const out = {};
@@ -1747,6 +1846,10 @@ function buildLocalSnapshot() {
       } catch (e) {}
     }
   }
+  BIG_KEYS.forEach(k => {
+    const v = bigGet(k);
+    if (v !== undefined) out[k] = v;
+  });
   return out;
 }
 let cloudSyncTimer = null;
@@ -1826,9 +1929,10 @@ async function loadFromCloud() {
       if (lastLocalEditAt >= fetchStartedAt) return false;
       Object.keys(remote).forEach(k => {
         try {
-          localStorage.setItem(k, JSON.stringify(remote[k]));
+          if (BIG_KEYS.includes(k)) bigSet(k, remote[k]);else localStorage.setItem(k, JSON.stringify(remote[k]));
         } catch (e) {}
       });
+      await bigFlush();
       return true;
     }
     return false;
@@ -3128,8 +3232,8 @@ function saveProgress(p) {
 }
 function loadEdits() {
   try {
-    const raw = localStorage.getItem(EDITS_KEY);
-    if (raw) return JSON.parse(raw);
+    const v = bigGet(EDITS_KEY);
+    if (v !== undefined) return v;
   } catch (e) {}
   // Nothing saved locally yet (fresh browser, or a Firebase load that hasn't
   // landed) — fall back to the bundled seed backup so the app isn't empty.
@@ -3139,21 +3243,21 @@ function loadEdits() {
 }
 function saveEdits(e) {
   try {
-    localStorage.setItem(EDITS_KEY, JSON.stringify(e));
-  } catch (e) {}
+    bigSet(EDITS_KEY, e);
+  } catch (err) {}
   queueCloudSync();
 }
 function loadBank() {
   try {
-    const raw = localStorage.getItem(BANK_KEY);
-    if (raw) return JSON.parse(raw);
+    const v = bigGet(BANK_KEY);
+    if (v !== undefined) return v;
   } catch (e) {}
   return (CONTENT_DATA.seed && CONTENT_DATA.seed.bank) || {};
 }
 function saveBank(b) {
   try {
-    localStorage.setItem(BANK_KEY, JSON.stringify(b));
-  } catch (e) {}
+    bigSet(BANK_KEY, b);
+  } catch (err) {}
   queueCloudSync();
 }
 function loadMoves() {
@@ -13155,7 +13259,8 @@ function App() {
     // Skip the debounce and push the full snapshot to Firebase right away.
     clearTimeout(cloudSyncTimer);
     const cloudOk = await pushToCloud();
-    setSaveFlash(cloudOk ? "✅ Saved to Firebase!" : "⚠️ Saved on this device only (offline)");
+    const localOk = await bigFlush();
+    setSaveFlash(cloudOk ? localOk ? "✅ Saved to Firebase!" : "⚠️ Sent to Firebase, but this device couldn't store it locally" : "⚠️ Saved on this device only (offline)");
     setTimeout(() => setSaveFlash(false), 1800);
   }
   async function exportAllData() {
@@ -14308,8 +14413,10 @@ function App() {
    then hydrate from Firebase in the background so other-device
    progress still shows up, without blocking first paint.
    ========================================================= */
-ReactDOM.createRoot(document.getElementById("root")).render(/*#__PURE__*/React.createElement(App, null));
-loadFromCloud().then(cloudSynced => {
+bigHydrate().catch(e => console.warn("bigHydrate failed", e)).then(() => {
+  ReactDOM.createRoot(document.getElementById("root")).render(/*#__PURE__*/React.createElement(App, null));
+  return loadFromCloud();
+}).then(cloudSynced => {
   if (cloudSynced) window.dispatchEvent(new Event("gs4-cloud-synced"));
 }).finally(() => {
   // Only now do mount-triggered saves (and any real edits) get allowed to
